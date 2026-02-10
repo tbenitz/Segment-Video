@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Live Video Object Segmenter</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <style>
+        body { background: #0f172a; color: #f8fafc; min-height: 100vh; display: flex; flex-direction: column; align-items: center; }
+        .editor-container { position: relative; max-width: 95vw; max-height: 70vh; margin: 20px 0; border: 2px solid #334155; border-radius: 12px; overflow: hidden; background: #000; }
+        canvas { display: block; max-width: 100%; max-height: 70vh; width: 100%; height: auto; }
+        #mask-canvas { position: absolute; top: 0; left: 0; pointer-events: none; opacity: 0.5; }
+        #ui-layer { position: absolute; top: 0; left: 0; cursor: crosshair; }
+        .controls { background: #1e293b; padding: 20px; border-radius: 12px; width: 100%; max-width: 800px; border: 1px solid #334155; }
+        .instructions { max-width: 800px; font-size: 0.95rem; opacity: 0.9; }
+        .loader { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(15, 23, 42, 0.95); display: flex; flex-direction: column; justify-content: center; align-items: center; z-index: 1000; }
+        .hidden { display: none !important; }
+    </style>
+</head>
+<body>
+<div id="loader" class="loader">
+    <div class="spinner-border text-primary mb-3" style="width: 3rem; height: 3rem;"></div>
+    <h4>Syncing AI Engine...</h4>
+</div>
+<div class="container py-4 text-center">
+    <h2 class="fw-bold mb-3">AI Interactive Object Segmenter</h2>
+    <p class="instructions mb-4">Live segmentation for webcam, uploaded videos, streams, and MJPEG traffic cams.<br>
+    Click an object → cyan mask appears and updates live every frame.<br>
+    <strong>Auto-Tracking (default)</strong>: Mask follows moving objects using centroid of previous mask.<br>
+    <strong>Static Point Mode</strong>: Always uses original clicked point (for static objects or fixed-position refining).<br>
+    Open console (F12) for detailed logs.</p>
+    <div class="controls mx-auto mb-4">
+        <div class="row g-2 align-items-center">
+            <div class="col-12 col-md-auto">
+                <button id="start-cam" class="btn btn-success px-4">Start Webcam</button>
+            </div>
+            <div class="col-12 col-md">
+                <input type="file" id="video-file" class="form-control bg-dark text-white border-secondary" accept="video/*">
+            </div>
+            <div class="col-12 col-md-auto">
+                <button id="play-pause" class="btn btn-info px-4" disabled>Play</button>
+            </div>
+            <div class="col-12 col-md-auto">
+                <button id="stop-source" class="btn btn-danger px-4" disabled>Stop Source</button>
+            </div>
+            <div class="col-12 col-md-auto">
+                <button id="clear-mask" class="btn btn-secondary px-4" disabled>Clear Mask</button>
+            </div>
+            <div class="col-12 col-md-auto">
+                <button id="download-btn" class="btn btn-primary px-4" disabled>Save Frame</button>
+            </div>
+        </div>
+        <div class="row g-2 mt-3 align-items-center">
+            <div class="col-12 col-lg">
+                <input type="text" id="video-url" class="form-control bg-dark text-white border-secondary" placeholder="e.g. http://example.com/mjpg/video.mjpg">
+            </div>
+            <div class="col-12 col-lg-auto">
+                <div class="form-check form-check-inline">
+                    <input class="form-check-input" type="checkbox" id="mjpeg-check">
+                    <label class="form-check-label text-white" for="mjpeg-check">MJPEG Stream</label>
+                </div>
+            </div>
+            <div class="col-12 col-lg-auto">
+                <button id="load-url" class="btn btn-outline-primary px-4">Load Stream</button>
+            </div>
+        </div>
+        <div class="row g-2 mt-3 justify-content-center">
+            <div class="col-auto">
+                <div class="form-check form-switch">
+                    <input class="form-check-input" type="checkbox" id="static-mode-check">
+                    <label class="form-check-label text-white" for="static-mode-check">Static Point Mode</label>
+                </div>
+            </div>
+        </div>
+        <span id="status-text" class="small text-info mt-3 d-block">Choose a video source to begin.</span>
+    </div>
+    <div class="editor-container mx-auto">
+        <canvas id="base-canvas"></canvas>
+        <canvas id="mask-canvas"></canvas>
+        <canvas id="ui-layer"></canvas>
+    </div>
+</div>
+<canvas id="inference-canvas" style="display: none;"></canvas>
+<video id="video" playsinline muted style="display: none;"></video>
+<img id="mjpeg-img" style="display: none;"></img>
+<script type="module">
+    import { InteractiveSegmenter, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.7";
+    let segmenter;
+    let isRunning = false;
+    let animationId;
+    let sourceElement = null;
+    let sourceType = null;
+    let staticMode = false;
+    let isSegmenting = false;
+    let originalKeypoint = null;
+    let lastKeypoint = null;
+    let updateCount = 0;
+    const baseCanvas = document.getElementById("base-canvas");
+    const inferenceCanvas = document.getElementById("inference-canvas");
+    const maskCanvas = document.getElementById("mask-canvas");
+    const uiLayer = document.getElementById("ui-layer");
+    const baseCtx = baseCanvas.getContext("2d");
+    const inferenceCtx = inferenceCanvas.getContext("2d");
+    const maskCtx = maskCanvas.getContext("2d", { willReadFrequently: true });
+    const video = document.getElementById("video");
+    const mjpegImg = document.getElementById("mjpeg-img");
+    const statusText = document.getElementById("status-text");
+    const downloadBtn = document.getElementById("download-btn");
+    const startCamBtn = document.getElementById("start-cam");
+    const videoFileInput = document.getElementById("video-file");
+    const videoUrlInput = document.getElementById("video-url");
+    const mjpegCheck = document.getElementById("mjpeg-check");
+    const loadUrlBtn = document.getElementById("load-url");
+    const playPauseBtn = document.getElementById("play-pause");
+    const stopSourceBtn = document.getElementById("stop-source");
+    const clearBtn = document.getElementById("clear-mask");
+    const staticModeCheck = document.getElementById("static-mode-check");
+
+    async function init() {
+        try {
+            console.log("Starting model load...");
+            const vision = await FilesetResolver.forVisionTasks(
+                "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.7/wasm"
+            );
+            segmenter = await InteractiveSegmenter.createFromOptions(vision, {
+                baseOptions: {
+                    modelAssetPath: `https://storage.googleapis.com/mediapipe-models/interactive_segmenter/magic_touch/float32/1/magic_touch.tflite`,
+                    delegate: "GPU"
+                },
+                outputCategoryMask: true,
+                outputConfidenceMasks: false
+            });
+            console.log("Model loaded successfully");
+            document.getElementById("loader").classList.add("hidden");
+        } catch (err) {
+            console.error("Model load error:", err);
+            document.querySelector("#loader h4").innerText = "Load failed. Check console.";
+        }
+    }
+
+    function setCanvasSize(w, h) {
+        if (w > 0 && h > 0) {
+            console.log("Setting canvas size:", w, "x", h);
+            [baseCanvas, inferenceCanvas, maskCanvas, uiLayer].forEach(c => {
+                c.width = w;
+                c.height = h;
+            });
+        }
+    }
+
+    function startAnimation() {
+        isRunning = true;
+        console.log("Animation loop started");
+        animate();
+    }
+
+    function stopAnimation() {
+        isRunning = false;
+        if (animationId) cancelAnimationFrame(animationId);
+        console.log("Animation loop stopped");
+    }
+
+    function computeCentroid() {
+        if (maskCanvas.width === 0 || maskCanvas.height === 0) {
+            console.log("Centroid error: mask canvas size 0");
+            return null;
+        }
+        const imageData = maskCtx.getImageData(0, 0, maskCanvas.width, maskCanvas.height).data;
+        const width = maskCanvas.width;
+        const height = maskCanvas.height;
+        let sumX = 0, sumY = 0, count = 0;
+        // Sample every 10 pixels for speed (adjust if needed)
+        for (let y = 0; y < height; y += 10) {
+            for (let x = 0; x < width; x += 10) {
+                const i = (y * width + x) * 4 + 3;
+                if (imageData[i] > 80) {
+                    sumX += x;
+                    sumY += y;
+                    count++;
+                }
+            }
+        }
+        console.log("Centroid calculation: pixels found =", count);
+        if (count < 30) { // Lowered threshold slightly to avoid losing track too easily
+            console.log("Centroid too weak – returning null");
+            return null;
+        }
+        const kp = { x: sumX / count / width, y: sumY / count / height };
+        console.log("Centroid computed:", kp);
+        return kp;
+    }
+
+    function animate() {
+        if (!isRunning || !sourceElement) return;
+        const src = sourceElement;
+        if ((src instanceof HTMLVideoElement && src.readyState >= src.HAVE_ENOUGH_DATA) ||
+            (src instanceof HTMLImageElement && src.complete && src.naturalWidth > 0)) {
+            baseCtx.drawImage(src, 0, 0);
+            inferenceCtx.drawImage(src, 0, 0); // Clean for model
+        }
+
+        // Always attempt live update after initial click
+        if (originalKeypoint && !isSegmenting) {
+            console.log("Update check passed – preparing next inference");
+            let keypoint = staticMode ? originalKeypoint : computeCentroid();
+            if (!keypoint && lastKeypoint) {
+                keypoint = lastKeypoint;
+                console.log("Using fallback keypoint (last):", keypoint);
+            } else if (!keypoint) {
+                keypoint = originalKeypoint;
+                console.log("Using fallback keypoint (original):", keypoint);
+            }
+            if (keypoint) {
+                lastKeypoint = keypoint;
+                isSegmenting = true;
+                console.log("Calling segment() with keypoint:", keypoint);
+                statusText.innerText = `Inference running... (updates: ${updateCount})`;
+                try {
+                    segmenter.segment(inferenceCanvas, { keypoint }, (result) => {
+                        console.log("Segment callback fired – applying mask");
+                        renderMask(result.categoryMask.getAsUint8Array());
+                        updateCount++;
+                        statusText.innerText = `Mask updated! (total: ${updateCount})`;
+                        isSegmenting = false;
+                    });
+                } catch (err) {
+                    console.error("segment() call error:", err);
+                    isSegmenting = false;
+                }
+            }
+        } else {
+            console.log(`Update skipped: originalKeypoint=${!!originalKeypoint} isSegmenting=${isSegmenting}`);
+        }
+
+        animationId = requestAnimationFrame(animate);
+    }
+
+    function stopCurrentSource() {
+        console.log("Stopping source");
+        stopAnimation();
+        isSegmenting = false;
+        originalKeypoint = null;
+        lastKeypoint = null;
+        updateCount = 0;
+        if (sourceElement === video) {
+            video.pause();
+            video.srcObject = null;
+            video.src = "";
+        } else if (sourceElement === mjpegImg) {
+            mjpegImg.src = "";
+        }
+        sourceElement = null;
+        sourceType = null;
+        baseCtx.clearRect(0, 0, baseCanvas.width, baseCanvas.height);
+        maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
+        setCanvasSize(0, 0);
+        updateButtons();
+        statusText.innerText = "Source stopped.";
+    }
+
+    function updateButtons() {
+        const active = !!sourceElement;
+        playPauseBtn.disabled = !active || sourceType === 'mjpeg';
+        stopSourceBtn.disabled = !active;
+        clearBtn.disabled = !active;
+        downloadBtn.disabled = true;
+        startCamBtn.disabled = active;
+        videoFileInput.disabled = active;
+        loadUrlBtn.disabled = active;
+        videoUrlInput.disabled = active;
+        mjpegCheck.disabled = active;
+        if (active && sourceType !== 'mjpeg') {
+            playPauseBtn.textContent = video.paused ? 'Play' : 'Pause';
+        }
+    }
+
+    // Source handlers (unchanged)
+    startCamBtn.onclick = async () => {
+        stopCurrentSource();
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+            video.srcObject = stream;
+            sourceElement = video;
+            sourceType = 'webcam';
+            video.onloadedmetadata = () => {
+                setCanvasSize(video.videoWidth || 640, video.videoHeight || 480);
+                startAnimation();
+                updateButtons();
+                statusText.innerText = "Webcam active. Click an object to segment.";
+            };
+        } catch (err) {
+            statusText.innerText = "Webcam access denied.";
+            console.error(err);
+        }
+    };
+
+    videoFileInput.onchange = (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+        stopCurrentSource();
+        const url = URL.createObjectURL(file);
+        video.srcObject = null;
+        video.src = url;
+        video.loop = true;
+        sourceElement = video;
+        sourceType = 'video';
+        video.load();
+        video.onloadedmetadata = () => {
+            setCanvasSize(video.videoWidth || 640, video.videoHeight || 480);
+            startAnimation();
+            video.play().catch(() => {});
+            updateButtons();
+            statusText.innerText = "Video loaded (looping). Click to segment.";
+        };
+    };
+
+    loadUrlBtn.onclick = () => {
+        const url = videoUrlInput.value.trim();
+        if (!url) return;
+        stopCurrentSource();
+        if (mjpegCheck.checked) {
+            mjpegImg.crossOrigin = "anonymous";
+            mjpegImg.src = url;
+            sourceElement = mjpegImg;
+            sourceType = 'mjpeg';
+            mjpegImg.onload = () => {
+                if (sourceElement === mjpegImg) {
+                    const w = mjpegImg.naturalWidth || 640;
+                    const h = mjpegImg.naturalHeight || 480;
+                    setCanvasSize(w, h);
+                    startAnimation();
+                    updateButtons();
+                    statusText.innerText = "MJPEG stream active. Click to segment.";
+                }
+            };
+            mjpegImg.onerror = () => statusText.innerText = "Failed to load MJPEG stream.";
+        } else {
+            video.crossOrigin = "anonymous";
+            video.srcObject = null;
+            video.src = url;
+            video.loop = true;
+            sourceElement = video;
+            sourceType = 'video';
+            video.load();
+            video.onloadedmetadata = () => {
+                setCanvasSize(video.videoWidth || 640, video.videoHeight || 480);
+                startAnimation();
+                video.play().catch((e) => statusText.innerText = "Auto-play failed: " + e.message);
+                updateButtons();
+                statusText.innerText = "Stream loaded. Click to segment.";
+            };
+            video.onerror = () => statusText.innerText = "Failed to load stream.";
+        }
+    };
+
+    playPauseBtn.onclick = () => {
+        if (sourceType === 'mjpeg') return;
+        if (video.paused) {
+            video.play();
+            playPauseBtn.textContent = 'Pause';
+        } else {
+            video.pause();
+            playPauseBtn.textContent = 'Play';
+        }
+    };
+
+    stopSourceBtn.onclick = stopCurrentSource;
+
+    staticModeCheck.onchange = () => {
+        staticMode = staticModeCheck.checked;
+        console.log("Static mode toggled:", staticMode);
+    };
+
+    clearBtn.onclick = () => {
+        console.log("Clearing mask");
+        maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
+        downloadBtn.disabled = true;
+        originalKeypoint = null;
+        lastKeypoint = null;
+        updateCount = 0;
+        isSegmenting = false;
+        statusText.innerText = "Mask cleared. Click to segment again.";
+    };
+
+    uiLayer.onclick = (e) => {
+        if (!segmenter || !sourceElement || isSegmenting) {
+            console.log("Click ignored: segmenter=", !!segmenter, "source=", !!sourceElement, "isSegmenting=", isSegmenting);
+            return;
+        }
+        const rect = uiLayer.getBoundingClientRect();
+        const x = (e.clientX - rect.left) / rect.width;
+        const y = (e.clientY - rect.top) / rect.height;
+        originalKeypoint = { x, y };
+        lastKeypoint = { x, y };
+        updateCount = 1;
+        isSegmenting = true;
+        uiLayer.style.pointerEvents = "none";
+        statusText.innerText = "Initial segmentation...";
+        console.log("Initial click keypoint:", originalKeypoint);
+        try {
+            segmenter.segment(inferenceCanvas, { keypoint: originalKeypoint }, (result) => {
+                console.log("Initial callback fired");
+                renderMask(result.categoryMask.getAsUint8Array());
+                downloadBtn.disabled = false;
+                uiLayer.style.pointerEvents = "auto";
+                isSegmenting = false;
+                statusText.innerText = "Initial mask ready – live updates active!";
+            });
+        } catch (err) {
+            console.error("Initial segment call error:", err);
+            isSegmenting = false;
+            uiLayer.style.pointerEvents = "auto";
+        }
+    };
+
+    function renderMask(maskArray) {
+        console.log("Rendering mask – array length:", maskArray.length);
+        const imageData = maskCtx.createImageData(maskCanvas.width, maskCanvas.height);
+        const data = imageData.data;
+        for (let i = 0; i < maskArray.length; i++) {
+            const offset = i * 4;
+            if (maskArray[i] > 0) {
+                data[offset] = 0;
+                data[offset + 1] = 255;
+                data[offset + 2] = 255;
+                data[offset + 3] = 160;
+            } else {
+                data[offset + 3] = 0;
+            }
+        }
+        maskCtx.putImageData(imageData, 0, 0);
+    }
+
+    downloadBtn.onclick = () => {
+        const temp = document.createElement("canvas");
+        temp.width = baseCanvas.width;
+        temp.height = baseCanvas.height;
+        const tCtx = temp.getContext("2d");
+        tCtx.drawImage(maskCanvas, 0, 0);
+        tCtx.globalCompositeOperation = "source-in";
+        tCtx.drawImage(baseCanvas, 0, 0);
+        const link = document.createElement("a");
+        link.download = "segmented-object.png";
+        link.href = temp.toDataURL();
+        link.click();
+    };
+
+    init();
+</script>
+</body>
+</html>
